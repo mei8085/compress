@@ -7,7 +7,6 @@ package zstd
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"maps"
 	"sync"
@@ -205,28 +204,25 @@ func (d *Decoder) Reset(r io.Reader) error {
 		}
 
 		dst, err := d.DecodeAll(b, dst)
-		if !errors.Is(err, ErrDecoderSizeExceeded) {
-			if err == nil {
-				err = io.EOF
-			}
+		if err == nil {
 			// Save output buffer
 			d.syncStream.dstBuf = dst
 			d.current.b = dst
-			d.current.err = err
+			d.current.err = io.EOF
 			d.current.flushed = true
 			if debugDecoder {
 				println("sync decode to", len(dst), "bytes, err:", err)
 			}
 			return nil
 		}
-		// The output does not fit WithDecoderMaxMemory, which caps the total
-		// decoded size when decoding in memory. A Reader follows the
-		// streaming contract, where the option caps the window instead, so
-		// decode this input as a stream after all; the shortcut has not
-		// consumed the reader. Drop the oversized buffer rather than keep it
-		// for reuse.
+		// Decode as a stream instead; the shortcut has not consumed the
+		// reader, and a failed decode must not deliver partial output.
+		// This also covers ErrDecoderSizeExceeded: WithDecoderMaxMemory caps
+		// the total decoded size when decoding in memory, while a Reader
+		// follows the streaming contract, where the option caps the window
+		// instead. Drop the failed decode rather than keep it for reuse.
 		if debugDecoder {
-			println("sync decode exceeded max memory after", len(dst), "bytes; streaming instead")
+			println("sync decode failed after", len(dst), "bytes; streaming instead:", err)
 		}
 		d.syncStream.dstBuf = nil
 	}
@@ -510,6 +506,7 @@ func (d *Decoder) nextBlock(blocking bool) (ok bool) {
 				printf("CRC Check Failed: %08x (got) != %08x (on stream)\n", got, next.d.checkCRC)
 			}
 			d.current.err = ErrCRCMismatch
+			d.current.b = nil
 		} else {
 			if debugDecoder {
 				printf("CRC ok %08x\n", got)
@@ -557,13 +554,14 @@ func (d *Decoder) nextBlockSync() (ok bool) {
 			println("error after:", d.current.err)
 			return false
 		}
-		d.current.b = d.frame.history.b[histBefore:]
 		if debugDecoder {
 			println("history after:", len(d.frame.history.b))
 		}
 
+		b := d.frame.history.b[histBefore:]
+
 		// Check frame size (before CRC)
-		d.syncStream.decodedFrame += uint64(len(d.current.b))
+		d.syncStream.decodedFrame += uint64(len(b))
 		if d.syncStream.decodedFrame > d.frame.FrameContentSize {
 			if debugDecoder {
 				printf("DecodedFrame (%d) > FrameContentSize (%d)\n", d.syncStream.decodedFrame, d.frame.FrameContentSize)
@@ -584,7 +582,7 @@ func (d *Decoder) nextBlockSync() (ok bool) {
 		// Update/Check CRC
 		if d.frame.HasCheckSum {
 			if !d.frame.o.ignoreChecksum {
-				d.frame.crc.Write(d.current.b)
+				d.frame.crc.Write(b)
 			}
 			if d.current.d.Last {
 				if !d.frame.o.ignoreChecksum {
@@ -598,6 +596,8 @@ func (d *Decoder) nextBlockSync() (ok bool) {
 				}
 			}
 		}
+		// The block passed all integrity checks; it may be delivered.
+		d.current.b = b
 		d.syncStream.inFrame = !d.current.d.Last
 	}
 	return true
@@ -820,16 +820,22 @@ func (d *Decoder) startStreamDecoder(ctx context.Context, r io.Reader, output ch
 				if debugDecoder && hasErr {
 					println("executeSequences returned:", do.err)
 				}
-				do.b = block.dst
+				// On error, block.dst still holds this block decoder's
+				// previous output, from this or an earlier stream.
+				if !hasErr {
+					do.b = block.dst
+				}
 			}
 			if !hasErr {
 				decodedFrame += uint64(len(do.b))
 				if decodedFrame > fcs {
 					println("fcs exceeded", block.Last, fcs, decodedFrame)
 					do.err = ErrFrameSizeExceeded
+					do.b = nil
 					hasErr = true
 				} else if block.Last && fcs != fcsUnknown && decodedFrame != fcs {
 					do.err = ErrFrameSizeMismatch
+					do.b = nil
 					hasErr = true
 				} else {
 					if debugDecoder {
