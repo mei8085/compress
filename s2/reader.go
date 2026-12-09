@@ -185,6 +185,10 @@ func (r *Reader) Reset(reader io.Reader) {
 	r.j = 0
 	r.blockStart = 0
 	r.readHeader = r.ignoreStreamID
+	// Reset the frame type so a reused reader does not keep applying
+	// the previous stream's block constraints. It is set again when the
+	// next stream identifier chunk is read.
+	r.snappyFrame = false
 }
 
 func (r *Reader) readFull(p []byte, allowEOF bool) (ok bool) {
@@ -665,8 +669,9 @@ func (r *Reader) DecodeConcurrent(w io.Writer, concurrent int) (written int64, e
 }
 
 // Skip will skip n bytes forward in the decompressed output.
-// For larger skips this consumes less CPU and is faster than reading output and discarding it.
-// CRC is not checked on skipped blocks.
+// For larger skips this consumes less memory than reading output and
+// discarding it, but blocks are still fully decoded and validated, so a
+// corrupt block can never be accepted by skipping it.
 // io.ErrUnexpectedEOF is returned if the stream ends before all bytes have been skipped.
 // If a decoding error is encountered subsequent calls to Read will also fail.
 func (r *Reader) Skip(n int64) error {
@@ -739,30 +744,38 @@ func (r *Reader) Skip(n int64) error {
 				r.err = err
 				return r.err
 			}
+			if r.snappyFrame && dLen > maxSnappyBlockSize {
+				r.err = ErrCorrupt
+				return r.err
+			}
 			if dLen > r.maxBlock {
 				r.err = ErrCorrupt
 				return r.err
 			}
+			// Always decode and validate the block, even when it is going to
+			// be skipped completely, so a corrupt block produces the same
+			// failure as a regular Read.
+			if len(r.decoded) < dLen {
+				r.decoded = make([]byte, dLen)
+			}
+			if _, err := Decode(r.decoded, buf); err != nil {
+				r.err = err
+				return r.err
+			}
+			if !r.ignoreCRC && crc(r.decoded[:dLen]) != checksum {
+				r.err = ErrCRC
+				return r.err
+			}
 			// Check if destination is within this block
 			if int64(dLen) > n {
-				if len(r.decoded) < dLen {
-					r.decoded = make([]byte, dLen)
-				}
-				if _, err := Decode(r.decoded, buf); err != nil {
-					r.err = err
-					return r.err
-				}
-				if crc(r.decoded[:dLen]) != checksum {
-					r.err = ErrCorrupt
-					return r.err
-				}
-			} else {
-				// Skip block completely
-				n -= int64(dLen)
-				r.blockStart += int64(dLen)
-				dLen = 0
+				// Keep the decoded block available for the caller to read.
+				r.i, r.j = 0, dLen
+				continue
 			}
-			r.i, r.j = 0, dLen
+			// Skip block completely
+			n -= int64(dLen)
+			r.blockStart += int64(dLen)
+			r.i, r.j = 0, 0
 			continue
 		case chunkTypeUncompressedData:
 			r.blockStart += int64(r.j)
@@ -772,7 +785,7 @@ func (r *Reader) Skip(n int64) error {
 				return r.err
 			}
 			if !r.ensureBufferSize(chunkLen) {
-				if r.err != nil {
+				if r.err == nil {
 					r.err = ErrUnsupported
 				}
 				return r.err
@@ -784,6 +797,10 @@ func (r *Reader) Skip(n int64) error {
 			checksum := uint32(buf[0]) | uint32(buf[1])<<8 | uint32(buf[2])<<16 | uint32(buf[3])<<24
 			// Read directly into r.decoded instead of via r.buf.
 			n2 := chunkLen - checksumSize
+			if r.snappyFrame && n2 > maxSnappyBlockSize {
+				r.err = ErrCorrupt
+				return r.err
+			}
 			if n2 > len(r.decoded) {
 				if n2 > r.maxBlock {
 					r.err = ErrCorrupt
@@ -794,11 +811,11 @@ func (r *Reader) Skip(n int64) error {
 			if !r.readFull(r.decoded[:n2], false) {
 				return r.err
 			}
-			if int64(n2) < n {
-				if crc(r.decoded[:n2]) != checksum {
-					r.err = ErrCorrupt
-					return r.err
-				}
+			// Always validate the block, even if it is going to be skipped
+			// completely, so a corrupt block fails the same way as Read.
+			if !r.ignoreCRC && crc(r.decoded[:n2]) != checksum {
+				r.err = ErrCRC
+				return r.err
 			}
 			r.i, r.j = 0, n2
 			continue
@@ -816,6 +833,9 @@ func (r *Reader) Skip(n int64) error {
 					r.err = ErrCorrupt
 					return r.err
 				}
+				r.snappyFrame = true
+			} else {
+				r.snappyFrame = false
 			}
 
 			continue

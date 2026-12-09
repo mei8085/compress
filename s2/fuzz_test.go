@@ -177,6 +177,11 @@ func FuzzStreamDecode(f *testing.F) {
 		dec.Reset(bytes.NewReader(data))
 		dec.DecodeConcurrent(io.Discard, 2)
 
+		// Using Skip, which must validate blocks just like Read; any returned
+		// error is acceptable, it must never panic on malformed input.
+		dec.Reset(bytes.NewReader(data))
+		_ = dec.Skip(int64(len(data)) + 1)
+
 		// Use ByteReader.
 		dec.Reset(bytes.NewReader(data))
 		for {
