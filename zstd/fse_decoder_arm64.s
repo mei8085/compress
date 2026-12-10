@@ -122,20 +122,6 @@ build_table_main_table:
 	RET
 
 build_table_check1_ok:
-	TST  $0xff, R1
-	BNE  build_table_check2_ok
-	AND  $0xffff, R6, R16
-	AND  $0xffff, R7, R15
-	CMP  R16, R15
-	BNE  build_table_check2_ok
-	MOVD ctx+8(FP), R0
-	MOVD R7, 24(R0)
-	MOVD R6, 32(R0)
-	MOVD $+3, R16
-	MOVD R16, ret+16(FP)
-	RET
-
-build_table_check2_ok:
 	ADD  $1, R6, R6
 	CMP  R0, R6
 	BLT  build_table_main_table

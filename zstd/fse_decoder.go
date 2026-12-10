@@ -69,8 +69,11 @@ func tableStep(tableSize uint32) uint32 {
 	return (tableSize >> 1) + (tableSize >> 3) + 3
 }
 
-// readNCount will read the symbol distribution so decoding tables can be constructed.
-func (s *fseDecoder) readNCount(b *byteReader, maxSymbol uint16) error {
+// readNCount will read the symbol distribution for table t and build its
+// decoding table. The caller must transform it for the table's symbol
+// semantics before decoding.
+func (s *fseDecoder) readNCount(b *byteReader, t tableIndex) error {
+	maxSymbol := uint16(maxTableSymbol[t])
 	var (
 		charnum   uint16
 		previous0 bool
@@ -80,7 +83,8 @@ func (s *fseDecoder) readNCount(b *byteReader, maxSymbol uint16) error {
 	}
 	bitStream := b.Uint32NC()
 	nbBits := uint((bitStream & 0xF) + minTablelog) // extract tableLog
-	if nbBits > tablelogAbsoluteMax {
+	// The format allows offset tables up to log 8, the others up to 9.
+	if nbBits > tablelogAbsoluteMax || t == tableOffsets && nbBits > 8 {
 		println("Invalid tablelog:", nbBits)
 		return errors.New("tableLog too large")
 	}
@@ -185,10 +189,11 @@ func (s *fseDecoder) readNCount(b *byteReader, maxSymbol uint16) error {
 		}
 	}
 	s.symbolLen = charnum
-	if s.symbolLen <= 1 {
-		return fmt.Errorf("symbolLen (%d) too small", s.symbolLen)
-	}
-	if s.symbolLen > maxSymbolValue+1 {
+	// A run of zero counts can step past maxSymbol, so check the total.
+	// A single symbol with the whole probability is allowed: the format
+	// permits it and the reference decoder accepts it, even though its
+	// encoder writes RLE mode instead.
+	if s.symbolLen > maxSymbol+1 {
 		return fmt.Errorf("symbolLen (%d) too big", s.symbolLen)
 	}
 	if remaining != 1 {

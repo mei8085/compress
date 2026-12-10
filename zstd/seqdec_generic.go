@@ -78,12 +78,6 @@ func (s *sequenceDecs) decode(seqs []seqVals) error {
 						temp = s.prevOffset[mo]
 					}
 
-					if temp == 0 {
-						// 0 is not valid; input is corrupted; force offset to 1
-						println("WARNING: temp was 0")
-						temp = 1
-					}
-
 					if mo != 1 {
 						s.prevOffset[2] = s.prevOffset[1]
 					}

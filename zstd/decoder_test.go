@@ -2875,3 +2875,105 @@ func TestDecodeAllChecksumPerBlock(t *testing.T) {
 		})
 	}
 }
+
+// singleSymbolDict is the example dictionary of "Matches into a formatted
+// dictionary header" in the reference decoder's decompressor_permissive.md.
+// Its sequence tables each give one symbol the whole probability: literal
+// length 0, offset code 0 and match length 3.
+var singleSymbolDict = []byte("\x37\xa4\x30\xec\x01\x00\x00\x00\x80\x10\xf0\x03\xf0\x03\xf0\x03" +
+	"\x04\x00\x00\x00\x04\x00\x00\x00\x04\x00\x00\x00" + strings.Repeat("A", 16))
+
+// TestDecoderSingleSymbolTables decodes sequence tables that give one symbol
+// the whole probability. The format allows them, and the reference decoder
+// accepts them, though its encoder uses RLE mode instead. readNCount used to
+// require two symbols, and the table builder rejected the state that maps to
+// itself without reading bits, which only such a table produces.
+func TestDecoderSingleSymbolTables(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  []DOption
+		frame string
+		want  string
+	}{
+		// A raw block, then a block with three "\xf0\x03" tables, each symbol 0
+		// with probability 32 of 32: no literals, repeat offset 2 (4), match
+		// length 3.
+		{"block", nil, "\x28\xb5\x2f\xfd\x00\x00\x20\x00\x00abcd\x5d\x00\x00\x00\x01\xa8\xf0\x03\xf0\x03\xf0\x03\x00\x80", "abcdabc"},
+		// The same sequence from the tables of singleSymbolDict, in repeat mode.
+		{"dict", []DOption{WithDecoderDicts(singleSymbolDict)}, "\x28\xb5\x2f\xfd\x03\x00\x01\x00\x00\x00\x2d\x00\x00\x00\x01\xfc\x00\x80", "AAA"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, c := range []int{1, 4} {
+				dec, err := NewReader(nil, append([]DOption{WithDecoderConcurrency(c)}, tt.opts...)...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := dec.DecodeAll([]byte(tt.frame), nil)
+				if err != nil || string(got) != tt.want {
+					t.Errorf("DecodeAll, concurrency %d: got %q, %v, want %q", c, got, err, tt.want)
+				}
+				if err := dec.Reset(strings.NewReader(tt.frame)); err != nil {
+					t.Fatal(err)
+				}
+				got, err = io.ReadAll(dec)
+				if err != nil || string(got) != tt.want {
+					t.Errorf("stream, concurrency %d: got %q, %v, want %q", c, got, err, tt.want)
+				}
+				dec.Close()
+			}
+		})
+	}
+}
+
+// TestDecoderTableLogLimits checks the accuracy log limits of sequence
+// tables: the format allows offset tables up to log 8, the others up to 9.
+// readNCount accepted 9 for all of them, so blocks with an offset table of
+// log 9 decoded where the reference decoder reports corruption.
+func TestDecoderTableLogLimits(t *testing.T) {
+	// Two symbols with equal probability, at log 8 and log 9.
+	const log8, log9 = "\x13\xf8\x0f", "\x14\xf0\x3f"
+	// frame returns a raw block of 8 bytes, then a block with one sequence
+	// without literals, with offset code 0 and match length code 0 from the
+	// given tables. Initial states of 0 select symbol 0.
+	frame := func(modes byte, tables, bits string) []byte {
+		blk := "\x00\x01" + string(modes) + tables + bits
+		hdr := string([]byte{byte(len(blk)<<3 | 5), 0, 0})
+		return []byte("\x28\xb5\x2f\xfd\x00\x18\x40\x00\x00abcdefgh" + hdr + blk)
+	}
+	tests := []struct {
+		name string
+		in   []byte
+		want string // empty when decoding must fail
+	}{
+		// Offsets in FSE mode, the others in RLE mode.
+		{"offsets-log-8", frame(0x64, "\x00"+log8+"\x00", "\x00\x01"), "abcdefghefg"},
+		{"offsets-log-9", frame(0x64, "\x00"+log9+"\x00", "\x00\x02"), ""},
+		// Match lengths in FSE mode, the others in RLE mode.
+		{"match-lengths-log-9", frame(0x58, "\x00\x00"+log9, "\x00\x02"), "abcdefghefg"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, c := range []int{1, 4} {
+				dec, err := NewReader(nil, WithDecoderConcurrency(c))
+				if err != nil {
+					t.Fatal(err)
+				}
+				check := func(what string, got []byte, err error) {
+					t.Helper()
+					if tt.want == "" && err == nil || tt.want != "" && (err != nil || string(got) != tt.want) {
+						t.Errorf("%s, concurrency %d: got %q, %v, want %q", what, c, got, err, tt.want)
+					}
+				}
+				got, err := dec.DecodeAll(tt.in, nil)
+				check("DecodeAll", got, err)
+				if err := dec.Reset(bytes.NewReader(tt.in)); err != nil {
+					t.Fatal(err)
+				}
+				got, err = io.ReadAll(dec)
+				check("stream", got, err)
+				dec.Close()
+			}
+		})
+	}
+}

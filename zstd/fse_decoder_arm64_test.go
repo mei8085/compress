@@ -61,9 +61,6 @@ func buildDtableRef(s *fseDecoder) error {
 			if newState > tableSize {
 				return fmt.Errorf("newState (%d) outside table size (%d)", newState, tableSize)
 			}
-			if newState == uint16(u) && nBits == 0 {
-				return fmt.Errorf("newState (%d) == oldState (%d) and no bits", newState, u)
-			}
 			s.dt[u&maxTableMask].setNewState(newState)
 		}
 	}
