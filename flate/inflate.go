@@ -349,6 +349,7 @@ type decompressor struct {
 	hasCP     bool  // WithResumeFrom was supplied
 	uncOffset int64 // baseline uncompressed offset (from a resume checkpoint)
 	cpBuf     []byte
+	eof       bool // the stream had already ended at the resume checkpoint
 }
 
 func (f *decompressor) nextBlock() {
@@ -409,6 +410,12 @@ func (f *decompressor) Read(b []byte) (int, error) {
 		if f.err != nil {
 			return 0, f.err
 		}
+		if f.eof {
+			// The stream ended at the checkpoint this reader was resumed from;
+			// no further blocks exist.
+			f.err = io.EOF
+			return 0, io.EOF
+		}
 
 		f.doStep()
 
@@ -442,6 +449,10 @@ func (f *decompressor) WriteTo(w io.Writer) (int64, error) {
 			return total, f.err
 		}
 		if f.err == nil {
+			if f.eof {
+				// The stream ended at the resume checkpoint; no further blocks.
+				return total, nil
+			}
 			f.doStep()
 		}
 		if len(f.toRead) == 0 && f.err != nil && !flushed {
@@ -684,7 +695,16 @@ func (f *decompressor) finishBlock() {
 	}
 
 	if f.cb != nil {
+		// The checkpoint marks the start of the next deflate block: the last
+		// consumed bit is at roffset*8-nb-1, so the next bit is roffset*8-nb.
 		bitPos := f.roffset*8 - int64(f.nb)
+		if f.final {
+			// A final block ends on a byte boundary: the up-to-7 unconsumed
+			// bits are the EOB's zero padding, which are part of the block
+			// that has just finished. The resumed reader must therefore start
+			// after every byte already read, byte aligned.
+			bitPos = f.roffset * 8
+		}
 		f.cpBuf = f.dict.appendWindow(f.cpBuf[:0])
 		f.cb(InflateCheckpoint{
 			UncompressedOffset: f.uncOffset + f.dict.decoded(),
@@ -827,7 +847,12 @@ func (f *decompressor) Reset(r io.Reader, dict []byte) error {
 
 // ResetCP will adjust the input to the provided checkpoint.
 // It is assumed the input stream is forwarded to cp.CompressedOffset.
+// An invalid checkpoint returns a CorruptInputError and leaves the
+// decoder's previous state untouched.
 func (f *decompressor) ResetCP(r io.Reader, cp InflateCheckpoint) error {
+	if err := validateCP(cp); err != nil {
+		return err
+	}
 	*f = decompressor{
 		r:        makeReader(r),
 		bits:     f.bits,
@@ -841,17 +866,50 @@ func (f *decompressor) ResetCP(r io.Reader, cp InflateCheckpoint) error {
 	return f.applyCP(cp)
 }
 
+// validateCP checks a resume checkpoint for structural validity without
+// referencing the input stream. Checkpoints may originate outside the process,
+// so every field that can drive a slice or shift operation is bounded here.
+func validateCP(cp InflateCheckpoint) error {
+	if cp.CompressedOffset < 0 || cp.UncompressedOffset < 0 {
+		return CorruptInputError(cp.CompressedOffset)
+	}
+	if cp.BitOffset > 7 {
+		return CorruptInputError(cp.CompressedOffset)
+	}
+	if len(cp.Window) > maxMatchOffset {
+		return CorruptInputError(cp.CompressedOffset)
+	}
+	// A window can only contain bytes that have already been decoded.
+	if int64(len(cp.Window)) > cp.UncompressedOffset {
+		return CorruptInputError(cp.CompressedOffset)
+	}
+	// The final block always ends on a byte boundary (its EOB is zero-padded),
+	// so a final checkpoint can never carry a sub-byte offset.
+	if cp.Final && cp.BitOffset != 0 {
+		return CorruptInputError(cp.CompressedOffset)
+	}
+	return nil
+}
+
 // applyCP seeds the decompressor state from a resume checkpoint:
 // loads the sliding window, sets the absolute compressed/uncompressed
 // offsets, and skips cp.BitOffset bits into the first input byte so
 // the next decode aligns with the start of a deflate block.
 func (f *decompressor) applyCP(cp InflateCheckpoint) error {
+	if err := validateCP(cp); err != nil {
+		return err
+	}
 	f.dict.init(maxMatchOffset, cp.Window)
 	f.roffset = cp.CompressedOffset
 	f.uncOffset = cp.UncompressedOffset
 	f.final = cp.Final
 	f.b = 0
 	f.nb = 0
+	if cp.Final {
+		// The stream had already ended when this checkpoint was taken.
+		f.eof = true
+		return nil
+	}
 	if cp.BitOffset > 0 {
 		c, err := f.r.ReadByte()
 		if err != nil {
@@ -891,9 +949,8 @@ type InflateCheckpoint struct {
 }
 
 // WithEobCallback will call the provided function after each block
-// with the current gzip checkpoint.
-// After returning the provided window can no longer be referenced.
-// The callback will not be triggered after a block is marked "final".
+// with the current gzip checkpoint, including the final block.
+// After returning, the provided window can no longer be referenced.
 // The callback is not retained after Reset.
 func WithEobCallback(cb func(InflateCheckpoint)) ReaderOpt {
 	return func(f *decompressor) {
